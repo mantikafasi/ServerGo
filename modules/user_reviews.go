@@ -422,10 +422,7 @@ func AddUserReviewsUser(code string, clientmod string, authUrl string, ip string
 	dbUser, err := GetDBUserViaDiscordID(discordUser.ID.String())
 
 	if dbUser != nil {
-		if dbUser.Type == -1 {
-			return "You have been banned from ReviewDB", errors.New("You have been banned from ReviewDB")
-		}
-
+		// banned users can still login to delete their own reviews, posting is blocked by filtering.ReviewDB
 		if !strings.HasPrefix(dbUser.Token, "rdb.") {
 			dbUser.Token = token
 		}
@@ -1404,6 +1401,10 @@ func updateReviewScoreAndUserReputation(reviewID int32, reviewerID int32, delta 
 // Toggling from one vote direction to the other adds ±2 to the score.
 // A user cannot vote on their own review and cannot vote the same direction twice.
 func VoteReview(voter *schemas.URUser, reviewID int32, isUpvote bool) error {
+	if voter.Type == schemas.UserTypeBanned {
+		return errors.New("you cannot vote while banned")
+	}
+
 	review, err := GetReview(reviewID)
 	if err != nil {
 		return errors.New("invalid review ID")
