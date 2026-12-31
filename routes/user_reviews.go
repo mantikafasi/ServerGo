@@ -2,6 +2,7 @@ package routes
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -9,8 +10,8 @@ import (
 	"server-go/common"
 	"server-go/database/schemas"
 	"server-go/modules"
-	discord_utils "server-go/modules/discord"
 	"server-go/modules/filtering"
+	"server-go/modules/identitycache"
 	"strconv"
 	"strings"
 	"time"
@@ -73,7 +74,7 @@ func AddReview(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 	}
 
-	if slices.Contains(common.OptedOut, fmt.Sprint(data.DiscordID)) {
+	if common.IsOptedOut(fmt.Sprint(data.DiscordID)) {
 		response.Message = "This user opted out"
 		w.WriteHeader(http.StatusNotAcceptable) // it probably doesnt make sense but trolley
 	}
@@ -303,7 +304,7 @@ func GetReviews(w http.ResponseWriter, r *http.Request) {
 	response := ReviewResponse{}
 	count := 0
 
-	if slices.Contains(common.OptedOut, fmt.Sprint(userID)) {
+	if common.IsOptedOut(fmt.Sprint(userID)) {
 		response.OptedOut = true
 
 		reviews = []schemas.UserReview{{
@@ -552,7 +553,9 @@ func Settings(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		fmt.Println(err)
 	}
-	common.OptedOut = optedOutUsers
+	if err == nil {
+		common.SetOptedOutUsers(optedOutUsers)
+	}
 }
 
 func AppealReview(w http.ResponseWriter, r *http.Request) {
@@ -787,7 +790,8 @@ func GetUserReputation(w http.ResponseWriter, r *http.Request) {
 
 func GetUserInfoByID(w http.ResponseWriter, r *http.Request) {
 	discordID := chi.URLParam(r, "discordid")
-	if discordID == "" {
+	userID, err := strconv.ParseUint(discordID, 10, 64)
+	if err != nil || userID == 0 || strconv.FormatUint(userID, 10) != discordID {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
@@ -803,7 +807,12 @@ func GetUserInfoByID(w http.ResponseWriter, r *http.Request) {
 	}
 
 	user, err := modules.GetDBUserViaDiscordID(discordID)
-	if err == nil && user != nil {
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+
+	if user != nil {
 		response := UserInfo{
 			DiscordID:    user.DiscordID,
 			Username:     user.Username,
@@ -813,37 +822,31 @@ func GetUserInfoByID(w http.ResponseWriter, r *http.Request) {
 			OptedOut:     user.OptedOut,
 			Reputation:   user.Reputation,
 		}
-		if slices.Contains(common.OptedOut, discordID) {
+		if common.IsOptedOut(discordID) {
 			response.OptedOut = true
 		}
 		json.NewEncoder(w).Encode(response)
 		return
 	}
 
-	userID, err := strconv.ParseInt(discordID, 10, 64)
+	identity, err := modules.GetDiscordIdentity(r.Context(), discordID)
 	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
+		if errors.Is(err, identitycache.ErrNotFound) {
+			w.WriteHeader(http.StatusNotFound)
+		} else {
+			w.Header().Set("Retry-After", "60")
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
 		return
-	}
-
-	discordUser, err := discord_utils.ArikawaState.User(discord.UserID(userID))
-	if err != nil {
-		w.WriteHeader(http.StatusNotFound)
-		return
-	}
-
-	avatarURL := discordUser.AvatarURL()
-	if avatarURL == "" {
-		avatarURL = "https://cdn.discordapp.com/embed/avatars/0.png"
 	}
 
 	response := UserInfo{
-		DiscordID:    discordUser.ID.String(),
-		Username:     common.Ternary(discordUser.Discriminator == "0", discordUser.Username, discordUser.Username+"#"+discordUser.Discriminator),
-		ProfilePhoto: avatarURL,
+		DiscordID:    discordID,
+		Username:     identity.Username,
+		ProfilePhoto: identity.AvatarURL,
 		Badges:       []schemas.UserBadge{},
 		Type:         0,
-		OptedOut:     slices.Contains(common.OptedOut, discordID),
+		OptedOut:     common.IsOptedOut(discordID),
 		Reputation:   0,
 	}
 

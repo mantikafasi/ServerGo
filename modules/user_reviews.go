@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"strconv"
 	"strings"
@@ -1225,14 +1226,16 @@ func DeleteBadge(id string) error {
 }
 
 type LeaderboardUser struct {
-	bun.BaseModel `bun:"table:users"`
-	DiscordID     string `bun:"discord_id" json:"discord_id"`
-	Username      string `bun:"username" json:"username"`
-	Count         int    `bun:"count" json:"review_count"`
-	AvatarURL     string `bun:"avatar_url" json:"avatar_url"`
+	bun.BaseModel   `bun:"table:users"`
+	DiscordID       string `bun:"discord_id" json:"discord_id"`
+	Username        string `bun:"username" json:"username"`
+	Count           int    `bun:"count" json:"review_count"`
+	AvatarURL       string `bun:"avatar_url" json:"avatar_url"`
+	IdentityManaged bool   `bun:"-" json:"identity_managed"`
 }
 
 var userCacheRefreshMu sync.Mutex
+var userCacheLastRefresh time.Time
 
 type ReputationStats struct {
 	DiscordID   string `bun:"discord_id" json:"discordID"`
@@ -1244,37 +1247,71 @@ type ReputationStats struct {
 	ReviewCount int    `bun:"review_count" json:"reviewCount"`
 }
 
-func GetLeaderboard() (leaderboard []LeaderboardUser, err error) {
-	leaderboard = []LeaderboardUser{}
-	err = database.DB.NewSelect().
-		Model((*schemas.UserCacheEntry)(nil)).
-		ColumnExpr("discord_id::text AS discord_id").
-		Column("username", "avatar_url").
-		ColumnExpr("review_count AS count").
-		OrderExpr("rank ASC").
-		Scan(context.Background(), &leaderboard)
-	if err != nil || len(leaderboard) != 0 {
-		return leaderboard, err
-	}
-
-	if err = RefreshUserCache(); err != nil {
-		return nil, err
-	}
-
-	err = database.DB.NewSelect().
-		Model((*schemas.UserCacheEntry)(nil)).
-		ColumnExpr("discord_id::text AS discord_id").
-		Column("username", "avatar_url").
-		ColumnExpr("review_count AS count").
-		OrderExpr("rank ASC").
+// readLeaderboard only reads local PostgreSQL data. Registered users always
+// take precedence over the external identity cache; old or missing Discord
+// identities remain placeholders until the background worker refreshes them.
+func readLeaderboard() ([]LeaderboardUser, error) {
+	leaderboard := []LeaderboardUser{}
+	err := database.DB.NewSelect().TableExpr("user_cache AS c").
+		ColumnExpr("c.discord_id::text AS discord_id").
+		ColumnExpr("COALESCE(u.username, d.username, 'Unknown User') AS username").
+		ColumnExpr("COALESCE(u.avatar_url, d.avatar_url, 'https://cdn.discordapp.com/embed/avatars/0.png') AS avatar_url").
+		ColumnExpr("c.review_count AS count").
+		Join("LEFT JOIN users AS u ON u.discord_id = c.discord_id").
+		Join("LEFT JOIN discord_identity_cache AS d ON d.discord_id = c.discord_id AND NOT d.missing AND d.fetched_at >= ?", time.Now().Add(-discordIdentityStale)).
+		Where("COALESCE(u.opted_out, false) = false").
+		Where("NOT EXISTS (SELECT 1 FROM manual_opt_outs m WHERE m.discord_id = c.discord_id)").
+		OrderExpr("c.rank ASC").
 		Scan(context.Background(), &leaderboard)
 	return leaderboard, err
+}
+
+func GetLeaderboard() ([]LeaderboardUser, error) {
+	leaderboard, err := readLeaderboard()
+	if err != nil {
+		return nil, err
+	}
+	if len(leaderboard) == 0 {
+		// Empty initial snapshot: rebuild ranks, but never query Discord
+		// from a leaderboard HTTP request.
+		if err = ensureUserCache(); err != nil {
+			return nil, err
+		}
+		leaderboard, err = readLeaderboard()
+		if err != nil {
+			return nil, err
+		}
+	}
+	// Include legacy opt-outs loaded from out.json, not just SQL opt-outs.
+	visible := leaderboard[:0]
+	for _, user := range leaderboard {
+		if !common.IsOptedOut(user.DiscordID) {
+			user.IdentityManaged = true
+			visible = append(visible, user)
+		}
+	}
+	return visible, nil
+}
+
+// Avoid repeated rank rebuilds for concurrent requests or a truly empty
+// leaderboard. The periodic worker still refreshes the snapshot independently.
+func ensureUserCache() error {
+	userCacheRefreshMu.Lock()
+	defer userCacheRefreshMu.Unlock()
+	if !userCacheLastRefresh.IsZero() {
+		return nil
+	}
+	return refreshUserCacheLocked()
 }
 
 // RefreshUserCache rebuilds the cached leaderboard data for reviewed users atomically.
 func RefreshUserCache() error {
 	userCacheRefreshMu.Lock()
 	defer userCacheRefreshMu.Unlock()
+	return refreshUserCacheLocked()
+}
+
+func refreshUserCacheLocked() error {
 
 	var leaderboard []LeaderboardUser
 
@@ -1287,6 +1324,8 @@ func RefreshUserCache() error {
 		Join("LEFT JOIN users AS u ON u.discord_id = r.profile_id").
 		// Type 0 is a user review; other types are server and integration reviews.
 		Where("r.type = 0").
+		Where("COALESCE(u.opted_out, false) = false").
+		Where("NOT EXISTS (SELECT 1 FROM manual_opt_outs m WHERE m.discord_id = r.profile_id)").
 		GroupExpr("r.profile_id, u.username, u.avatar_url").
 		OrderExpr("count DESC, r.profile_id ASC").
 		Limit(50).
@@ -1322,17 +1361,45 @@ func RefreshUserCache() error {
 			return err
 		}
 	}
-	return tx.Commit()
+	if _, err = tx.NewRaw(`
+		DELETE FROM discord_identity_cache d
+		WHERE NOT EXISTS (SELECT 1 FROM user_cache c WHERE c.discord_id = d.discord_id)
+			OR EXISTS (SELECT 1 FROM users u WHERE u.discord_id = d.discord_id)
+			OR EXISTS (SELECT 1 FROM manual_opt_outs m WHERE m.discord_id = d.discord_id)
+	`).Exec(context.Background()); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	userCacheLastRefresh = time.Now()
+	return nil
 }
 
-// StartUserCacheRefresher refreshes cached reviewed users at startup and every 24 hours.
+// StartUserCacheRefresher refreshes ranks once a day. Independently, the
+// worker resolves missing/stale identities without delaying leaderboard GETs.
 func StartUserCacheRefresher() {
 	go func() {
-		_ = RefreshUserCache()
-		ticker := time.NewTicker(24 * time.Hour)
-		defer ticker.Stop()
-		for range ticker.C {
-			_ = RefreshUserCache()
+		refreshRanks := func() {
+			if err := RefreshUserCache(); err != nil {
+				log.Printf("Leaderboard rank refresh failed: %v", err)
+			}
+		}
+		refreshRanks()
+		refreshLeaderboardIdentities()
+
+		rankTicker := time.NewTicker(24 * time.Hour)
+		identityTicker := time.NewTicker(time.Minute)
+		defer rankTicker.Stop()
+		defer identityTicker.Stop()
+		for {
+			select {
+			case <-rankTicker.C:
+				refreshRanks()
+				refreshLeaderboardIdentities()
+			case <-identityTicker.C:
+				refreshLeaderboardIdentities()
+			}
 		}
 	}()
 }

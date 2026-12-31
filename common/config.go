@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"sync"
 
 	goaway "github.com/TwiN/go-away"
 )
@@ -66,7 +67,25 @@ var Config *ConfigStr
 
 var GoodPersonConfig *GoodPersonConfigStr
 
-var OptedOut []string
+var optedOutMu sync.RWMutex
+var optedOut = map[string]struct{}{}
+
+func SetOptedOutUsers(users []string) {
+	next := make(map[string]struct{}, len(users))
+	for _, id := range users {
+		next[id] = struct{}{}
+	}
+	optedOutMu.Lock()
+	optedOut = next
+	optedOutMu.Unlock()
+}
+
+func IsOptedOut(id string) bool {
+	optedOutMu.RLock()
+	defer optedOutMu.RUnlock()
+	_, exists := optedOut[id]
+	return exists
+}
 
 func LoadConfig() {
 	Config = &ConfigStr{

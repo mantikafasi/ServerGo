@@ -206,6 +206,20 @@ type UserCacheEntry struct {
 	RefreshedAt time.Time `bun:"refreshed_at"`
 }
 
+// DiscordIdentityCacheEntry caches public identities of non-registered
+// leaderboard targets across process restarts. It is keyed by Discord ID,
+// not by rank, and never stores tokens, roles or private profile information.
+type DiscordIdentityCacheEntry struct {
+	bun.BaseModel `bun:"table:discord_identity_cache"`
+
+	DiscordID  string     `bun:"discord_id,pk,type:numeric"`
+	Username   string     `bun:"username"`
+	AvatarURL  string     `bun:"avatar_url"`
+	FetchedAt  *time.Time `bun:"fetched_at"`
+	RetryAfter time.Time  `bun:"retry_after"`
+	Missing    bool       `bun:"missing"`
+}
+
 type ReviewVote struct {
 	bun.BaseModel `bun:"table:review_votes"`
 
