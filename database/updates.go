@@ -41,5 +41,19 @@ func UpdateDB() error {
 			refreshed_at timestamptz NOT NULL
 		)
 	`).Exec(context.Background())
+
+	if err != nil {
+		return err
+	}
+	_, err = DB.NewRaw(`
+		CREATE TABLE IF NOT EXISTS discord_identity_cache (
+			discord_id numeric PRIMARY KEY,
+			username text NOT NULL,
+			avatar_url text NOT NULL,
+			fetched_at timestamptz,
+			retry_after timestamptz NOT NULL,
+			missing boolean NOT NULL
+		)
+	`).Exec(context.Background())
 	return err
 }

@@ -29,7 +29,6 @@ func main() {
 		fmt.Println(err)
 		os.Exit(1)
 	}
-	modules.StartUserCacheRefresher()
 
 	optedOutUsers, err := modules.GetOptedOutUsers()
 	if err != nil {
@@ -37,7 +36,8 @@ func main() {
 		os.Exit(1)
 	}
 
-	common.OptedOut = append(common.OptedOut, optedOutUsers...)
+	common.SetOptedOutUsers(optedOutUsers)
+	modules.StartUserCacheRefresher()
 
 	mux := chi.NewRouter()
 	prometheusMiddleware := chiprometheus.NewPatternMiddleware("reviewdb")

@@ -29,6 +29,7 @@ func CreateReviewDBSchemas() error {
 		(*schemas.Oauth2Token)(nil),
 		(*schemas.ReviewVote)(nil),
 		(*schemas.UserCacheEntry)(nil),
+		(*schemas.DiscordIdentityCacheEntry)(nil),
 		(*schemas.ManualOptOut)(nil),
 	}
 
